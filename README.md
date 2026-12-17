@@ -106,15 +106,39 @@ permissions.
 | `getKey` | remote JWKS | `JWTVerifyGetKey` override for tests |
 | `enabled` | `true` | |
 
-Cookie names follow Payload's `cookiePrefix`: `{prefix}-token` (access, the cookie Payload itself
-owns), `{prefix}-refresh`, `{prefix}-id-token`, and `{prefix}-oidc-login` during the login redirect.
-Their `domain` / `sameSite` / `secure` attributes come from the auth collection's `auth.cookies`, so
-the cookies this plugin writes and the ones Payload rewrites carry identical scope. `secure`
-defaults to whether `serverURL` is https.
-
 The plugin also forces `auth.removeTokenFromResponses`: the access token is a Keycloak credential
 for the whole realm, so it stays in the httpOnly cookie and never reaches the `me` or
 `refresh-token` JSON body.
+
+## Cookies
+
+Names follow Payload's `cookiePrefix`. Each cookie is scoped to the routes that read it, so other
+apps on the same host do not receive it:
+
+| Cookie | `Path` | |
+|---|---|---|
+| `{prefix}-token` | `basePath`, or `/` when it is empty | access token |
+| `{prefix}-refresh` | `basePath`, or `/` when it is empty | refresh token |
+| `{prefix}-id-token` | `{basePath}/api/auth` | `id_token_hint` for `/api/auth/logout` |
+| `{prefix}-oidc-login` | `{basePath}/api/auth` | only during the login redirect |
+
+Their `domain` / `sameSite` / `secure` attributes come from the auth collection's `auth.cookies`;
+`secure` defaults to whether `serverURL` is https.
+
+Give apps sharing a host a `cookiePrefix` each. With a common one, signing in to or out of an app
+under a `basePath` also drops the session of an app at the root, for the reason below.
+
+### Upgrading from 1.0.x
+
+Up to 1.0.1 the session cookies were written to `Path=/`. The upgrade needs no action and signs
+nobody out: the old cookies keep working, and the next login, refresh or logout clears each of them
+on `/` if its new path is a narrower one.
+
+- Code outside `basePath` that reads `{prefix}-token` or `{prefix}-refresh` stops receiving them.
+- `afterRefresh` hooks of the auth collection get an empty `token`: the plugin now writes the access
+  cookie itself instead of handing the token to Payload.
+- A downgrade under a `basePath` leaves the narrow cookies behind. Browsers send them ahead of the
+  ones on `/`, so 1.0.x keeps reading the stale ones until they expire or the user clears them.
 
 ## Timeouts and caching
 
@@ -146,6 +170,8 @@ for the whole realm, so it stays in the httpOnly cookie and never reaches the `m
   `KeycloakError.body` instead, which stays server-side and reaches the log.
 - A transport-level failure or timeout against the token endpoint carries no status and surfaces
   as a plain `500`.
+- Under a `basePath`, the `logout` server function from `@payloadcms/next/auth` does not end the
+  session: it deletes the access cookie on `/` only. Send the user to `GET /api/auth/logout` instead.
 - Every `*Url` serverProp the plugin passes to an admin component is **app-relative, without
   `basePath`** — the component prepends it. `redirect()` from `next/navigation` prepends `basePath`
   on its own, so only components rendering a plain anchor add it explicitly. Prepending it in both

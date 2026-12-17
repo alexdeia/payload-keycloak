@@ -7,12 +7,13 @@ import type { PluginContext } from '../src/types.js'
 
 import { createAfterLogoutHook, createMeHook, createRefreshHook } from '../src/hooks.js'
 import { createKeycloak, expiresAt } from '../src/keycloak.js'
-import { COOKIE, testContext } from './helpers/context.js'
+import { COOKIE, scopes, testContext } from './helpers/context.js'
 import { fakeKeycloak, type FakeKeycloak, KC } from './helpers/keycloak.js'
-import { makeTestReq } from './helpers/payload.js'
+import { getTestPayload, makeTestReq } from './helpers/payload.js'
 
 let fake: FakeKeycloak
 let ctx: PluginContext
+let ctxWithBase: PluginContext
 const user = { id: 1, collection: 'users' } as never
 
 type WithExp = { exp: number } | undefined
@@ -22,11 +23,13 @@ const reqWith = (cookie: string) =>
 beforeAll(async () => {
   fake = await fakeKeycloak()
   ctx = testContext(fake.getKey)
+  ctxWithBase = testContext(fake.getKey, { basePath: '/sub-path' })
 })
 
 beforeEach(() => {
   fake.tokens = null
   ctx.keycloak = createKeycloak({ ...KC, getKey: fake.getKey })
+  ctxWithBase.keycloak = createKeycloak({ ...KC, getKey: fake.getKey })
 })
 
 afterAll(() => fake.restore())
@@ -69,7 +72,7 @@ describe('hooks.refresh', () => {
     ).rejects.toBeInstanceOf(Forbidden)
   })
 
-  it('rotates the pair: access via refreshedToken/setCookie, refresh and id via responseHeaders', async () => {
+  const rotatedTokens = async () => {
     const access = await fake.sign({ sub: 's' }, { expiresIn: 300 })
     const rotated = await fake.sign({ sub: 's', typ: 'Refresh' }, { expiresIn: 1800 })
     fake.tokens = {
@@ -79,27 +82,91 @@ describe('hooks.refresh', () => {
       refresh_expires_in: 1800,
       refresh_token: rotated,
     }
+    return { access, rotated }
+  }
+
+  it('writes all three cookies itself and hands Payload neither the token nor the cookie', async () => {
+    const { access, rotated } = await rotatedTokens()
 
     const req = await reqWith(`${COOKIE.refresh}=rt-old`)
     const result = (await createRefreshHook(ctx)({ args: { req } as never, user })) as WithExp
 
-    expect(result).toMatchObject({ refreshedToken: access, setCookie: true, user })
+    expect(result).toMatchObject({ refreshedToken: '', setCookie: false, user })
     expect(result?.exp).toBe(Math.floor(expiresAt(rotated)! / 1000))
-    const cookies = req.responseHeaders?.getSetCookie() ?? []
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.refresh}=${rotated}`))).toBe(true)
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.idToken}=id-2`))).toBe(true)
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.access}=`))).toBe(false)
+    expect(scopes(req.responseHeaders?.getSetCookie())).toEqual([
+      `${COOKIE.access}=${access}; Path=/; Max-Age=1800`,
+      `${COOKIE.refresh}=${rotated}; Path=/; Max-Age=1800`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=id-2; Path=/api/auth; Max-Age=1800`,
+    ])
     expect(new URLSearchParams(fake.calls.at(-1)?.body).get('refresh_token')).toBe('rt-old')
+  })
+
+  /*
+   * Runs Payload's own refresh-token handler, so it pins the contract the hook relies on: with
+   * `setCookie: false` Payload writes no cookie, and nothing strips `refreshedToken` from the body.
+   */
+  it('through the Payload handler: no access token in the body, no cookie but ours', async () => {
+    const { access, rotated } = await rotatedTokens()
+    const payload = await getTestPayload()
+    const { config } = payload.collections.users
+    const doc = await payload.create({
+      collection: 'users',
+      data: { keycloakSub: '__hooks_test_refresh' },
+    })
+    const hooks = config.hooks.refresh
+    config.hooks.refresh = [createRefreshHook(ctxWithBase)]
+    try {
+      const req = await makeTestReq({
+        headers: new Headers({ cookie: `${COOKIE.refresh}=rt-old` }),
+        routeParams: { collection: 'users' },
+        url: 'http://localhost:3000/api/users/refresh-token',
+        user: { ...doc, _strategy: 'keycloak', collection: 'users' },
+      } as Partial<PayloadRequest>)
+      const endpoint = (config.endpoints || []).find(({ path }) => path === '/refresh-token')
+      const response = await endpoint!.handler(req)
+
+      expect(response.status).toBe(200)
+      const body = await response.text()
+      expect(JSON.parse(body).user.id).toBe(doc.id)
+      expect(body).not.toContain(access)
+      expect(response.headers.getSetCookie()).toEqual([])
+      expect(scopes(req.responseHeaders?.getSetCookie())).toEqual([
+        `${COOKIE.access}=; Path=/; Max-Age=0`,
+        `${COOKIE.access}=${access}; Path=/sub-path; Max-Age=1800`,
+        `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+        `${COOKIE.refresh}=${rotated}; Path=/sub-path; Max-Age=1800`,
+        `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+        `${COOKIE.idToken}=id-2; Path=/sub-path/api/auth; Max-Age=1800`,
+      ])
+    } finally {
+      config.hooks.refresh = hooks
+      await payload.delete({ id: doc.id, collection: 'users' })
+    }
   })
 })
 
 describe('hooks.afterLogout', () => {
-  it('clears the refresh and id cookies, Payload clears the access one', async () => {
+  const clearedBy = async (context: PluginContext) => {
     const req = await reqWith(`${COOKIE.refresh}=rt; ${COOKIE.idToken}=id`)
-    createAfterLogoutHook(ctx)({ collection: {} as never, context: {}, req })
-    const cookies = req.responseHeaders?.getSetCookie() ?? []
-    expect(cookies).toHaveLength(2)
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.refresh}=; Path=/; Max-Age=0`))).toBe(true)
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.idToken}=; Path=/; Max-Age=0`))).toBe(true)
+    createAfterLogoutHook(context)({ collection: {} as never, context: {}, req })
+    return scopes(req.responseHeaders?.getSetCookie())
+  }
+
+  it('clears all three cookies: Payload clears the access one on / only', async () => {
+    expect(await clearedBy(ctxWithBase)).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.access}=; Path=/sub-path; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=/sub-path; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/sub-path/api/auth; Max-Age=0`,
+    ])
+    expect(await clearedBy(ctx)).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/api/auth; Max-Age=0`,
+    ])
   })
 })

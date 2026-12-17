@@ -31,14 +31,19 @@ const parseLoginState = (raw: string | undefined): LoginState | undefined => {
 }
 
 export function createEndpoints(ctx: PluginContext): Endpoint[] {
-  const { adminRoute, apiRoute, basePath, cookies, cookieSettings, keycloak, loginRoute, serverURL } =
-    ctx
+  const {
+    adminRoute,
+    apiRoute,
+    basePath,
+    cookiePaths,
+    cookies,
+    cookieSettings,
+    keycloak,
+    loginRoute,
+    serverURL,
+  } = ctx
   const absolute = (path: string) => `${serverURL}${basePath}${path}`
   const callbackUri = absolute(`${apiRoute}/auth/callback`)
-  // Read only by /auth/callback, never by Payload. The session cookies stay at `/`: Payload writes
-  // the access cookie itself on refresh-token and logout with a hardcoded `Path=/`, and two cookies
-  // of the same name on different paths would be worse than the wide scope.
-  const loginCookiePath = `${basePath}${apiRoute}/auth`
 
   // In-app paths only: an open redirect here would hand the fresh session to a third party.
   const safeRedirect = (value: null | string) =>
@@ -47,7 +52,7 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
   // LoginRedirect stops auto-redirecting when `error` is present, so a broken IdP cannot loop.
   const loginFailed = (reason: string) =>
     redirectTo(absolute(`${adminRoute}${loginRoute}?error=${encodeURIComponent(reason)}`), [
-      clearCookie(cookies.login, cookieSettings, loginCookiePath),
+      clearCookie(cookies.login, cookieSettings, cookiePaths.login),
     ])
 
   const login: PayloadHandler = (req) => {
@@ -66,7 +71,7 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
       [
         setCookie(cookies.login, JSON.stringify(state), {
           maxAge: LOGIN_TTL_SECONDS,
-          path: loginCookiePath,
+          path: cookiePaths.login,
           settings: cookieSettings,
         }),
       ],
@@ -87,8 +92,8 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
     try {
       const tokens = await keycloak.exchangeCode(code, callbackUri, saved.verifier)
       return redirectTo(absolute(saved.redirect), [
-        ...sessionCookies(tokens, cookies, cookieSettings),
-        clearCookie(cookies.login, cookieSettings, loginCookiePath),
+        ...sessionCookies(tokens, cookies, cookiePaths, cookieSettings),
+        clearCookie(cookies.login, cookieSettings, cookiePaths.login),
       ])
     } catch (err) {
       req.payload.logger.error({ err, msg: '[keycloak-auth] code exchange failed' })
@@ -102,7 +107,7 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
         idToken: readCookie(req.headers, cookies.idToken),
         postLogoutRedirectUri: absolute(adminRoute),
       }),
-      clearSessionCookies(cookies, cookieSettings),
+      clearSessionCookies(cookies, cookiePaths, cookieSettings),
     )
 
   return [

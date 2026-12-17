@@ -8,8 +8,8 @@ export type CookieNames = {
 }
 
 /**
- * Names derive from Payload's `cookiePrefix` so the access token lands in the cookie Payload
- * already owns: `/me` reports its `exp`, `logout` clears it and `refresh-token` rewrites it.
+ * Names derive from Payload's `cookiePrefix`, so the access token lands in the cookie Payload itself
+ * looks for.
  */
 export const cookieNames = (prefix: string): CookieNames => ({
   access: `${prefix}-token`,
@@ -18,16 +18,22 @@ export const cookieNames = (prefix: string): CookieNames => ({
   refresh: `${prefix}-refresh`,
 })
 
-export const sessionCookieNames = (names: CookieNames): string[] => [
-  names.access,
-  names.refresh,
-  names.idToken,
-]
+export type CookiePaths = Record<keyof CookieNames, string>
 
 /**
- * The auth collection's `auth.cookies`, shared with Payload so that a cookie written here and the
- * same cookie rewritten by Payload carry identical attributes — otherwise a `domain` or `sameSite`
- * set by the host app produces two cookies of the same name with different scopes.
+ * Each cookie is scoped to the routes that read it, so apps sharing a host do not receive each
+ * other's tokens: the whole app for the session, `/auth/*` for the two only those endpoints read.
+ */
+export const cookiePaths = (basePath: string, apiRoute: string): CookiePaths => {
+  const app = basePath || '/'
+  const auth = `${basePath}${apiRoute}/auth`
+  return { access: app, idToken: auth, login: auth, refresh: app }
+}
+
+/**
+ * The auth collection's `auth.cookies`, shared with Payload so that the access cookie Payload clears
+ * on logout carries the same `domain` as the one written here — otherwise they are two different
+ * cookies of the same name.
  */
 export type CookieSettings = {
   domain?: string
@@ -74,22 +80,47 @@ export function setCookie(
 export const clearCookie = (name: string, settings: CookieSettings, path?: string): string =>
   setCookie(name, '', { maxAge: 0, path, settings })
 
+const SESSION = ['access', 'refresh', 'idToken'] as const
+
+/**
+ * Up to 1.0.1 the session cookies lived on `/`. A browser keeps such a cookie next to the new one of
+ * the same name for as long as the refresh token lives, so every write drops it first.
+ */
+const clearLegacyCookie = (name: string, path: string, settings: CookieSettings): string[] =>
+  path === '/' ? [] : [clearCookie(name, settings, '/')]
+
 /** Cookie lifetime follows the refresh token; the access token inside carries its own exp. */
 export function sessionCookies(
   tokens: TokenSet,
   names: CookieNames,
+  paths: CookiePaths,
   settings: CookieSettings,
 ): string[] {
   const maxAge = tokens.refresh_expires_in || tokens.expires_in
-  const cookies = [setCookie(names.access, tokens.access_token, { maxAge, settings })]
-  if (tokens.refresh_token) {
-    cookies.push(setCookie(names.refresh, tokens.refresh_token, { maxAge, settings }))
+  const values = {
+    access: tokens.access_token,
+    idToken: tokens.id_token,
+    refresh: tokens.refresh_token,
   }
-  if (tokens.id_token) {
-    cookies.push(setCookie(names.idToken, tokens.id_token, { maxAge, settings }))
-  }
-  return cookies
+  return SESSION.flatMap((key) => {
+    const value = values[key]
+    // Nothing to replace it with: the cookie the browser already has stays, wherever it lives.
+    if (!value) {
+      return []
+    }
+    return [
+      ...clearLegacyCookie(names[key], paths[key], settings),
+      setCookie(names[key], value, { maxAge, path: paths[key], settings }),
+    ]
+  })
 }
 
-export const clearSessionCookies = (names: CookieNames, settings: CookieSettings): string[] =>
-  sessionCookieNames(names).map((name) => clearCookie(name, settings))
+export const clearSessionCookies = (
+  names: CookieNames,
+  paths: CookiePaths,
+  settings: CookieSettings,
+): string[] =>
+  SESSION.flatMap((key) => [
+    ...clearLegacyCookie(names[key], paths[key], settings),
+    clearCookie(names[key], settings, paths[key]),
+  ])

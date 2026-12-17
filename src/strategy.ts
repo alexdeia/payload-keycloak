@@ -106,7 +106,12 @@ export function createStrategy(ctx: PluginContext): AuthStrategy {
           claims = await keycloak.verify(token).catch(() => null)
           if (claims && canSetHeaders) {
             responseHeaders = new Headers()
-            for (const cookie of sessionCookies(tokens, cookies, ctx.cookieSettings)) {
+            for (const cookie of sessionCookies(
+              tokens,
+              cookies,
+              ctx.cookiePaths,
+              ctx.cookieSettings,
+            )) {
               responseHeaders.append('Set-Cookie', cookie)
             }
           }

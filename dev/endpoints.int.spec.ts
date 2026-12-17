@@ -3,7 +3,7 @@ import type { Endpoint, PayloadHandler, PayloadRequest } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { createEndpoints } from '../src/endpoints.js'
-import { COOKIE, testContext } from './helpers/context.js'
+import { COOKIE, scopes, testContext } from './helpers/context.js'
 import { fakeKeycloak, type FakeKeycloak, KC, OIDC } from './helpers/keycloak.js'
 import { makeTestReq } from './helpers/payload.js'
 
@@ -129,10 +129,16 @@ describe('GET /auth/callback', () => {
     expect(body.get('code_verifier')).toBe('ver-1')
     expect(body.get('redirect_uri')).toBe(`${SERVER}${BASE}/api/auth/callback`)
 
-    expect(cookieValue(res, COOKIE.access)).toBe(access)
-    expect(cookieValue(res, COOKIE.refresh)).toBe('rt-1')
-    expect(cookieValue(res, COOKIE.idToken)).toBe('id-1')
-    expect(cookieValue(res, COOKIE.login)).toBe('')
+    // A session from before the paths were narrowed is dropped on / and set anew on its own path.
+    expect(scopes(res.headers.getSetCookie())).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.access}=${access}; Path=${BASE}; Max-Age=1800`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=rt-1; Path=${BASE}; Max-Age=1800`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=id-1; Path=${BASE}/api/auth; Max-Age=1800`,
+      `${COOKIE.login}=; Path=${BASE}/api/auth; Max-Age=0`,
+    ])
   })
 
   it('a failed code exchange lands on the login view with code_exchange_failed', async () => {
@@ -177,18 +183,32 @@ describe('GET /auth/logout', () => {
     expect(location.searchParams.get('id_token_hint')).toBe('id-1')
     expect(location.searchParams.get('post_logout_redirect_uri')).toBe(`${SERVER}${BASE}/admin`)
 
-    const cleared = res.headers.getSetCookie()
-    for (const name of [COOKIE.access, COOKIE.refresh, COOKIE.idToken]) {
-      expect(cleared.some((c) => c.startsWith(`${name}=; Path=/; Max-Age=0`))).toBe(true)
-    }
+    expect(scopes(res.headers.getSetCookie())).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.access}=; Path=${BASE}; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=${BASE}; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=${BASE}/api/auth; Max-Age=0`,
+    ])
+  })
+
+  it('without a basePath access and refresh stay on /, only id-token has a narrower path', async () => {
+    const res = await call('/auth/logout', '', {}, endpointsFor(''))
+    expect(scopes(res.headers.getSetCookie())).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/; Max-Age=0`,
+      `${COOKIE.idToken}=; Path=/api/auth; Max-Age=0`,
+    ])
   })
 })
 
-describe('cookie paths', () => {
+describe('login cookie path', () => {
   const setCookieFor = (response: Response, name: string) =>
     response.headers.getSetCookie().find((cookie) => cookie.startsWith(`${name}=`))
 
-  it('the login cookie is scoped to the app prefix, session cookies stay on Path=/', async () => {
+  it('is scoped to the auth routes and cleared on the same path', async () => {
     const withBase = await call('/auth/login', '', {}, endpointsFor(BASE))
     expect(setCookieFor(withBase, COOKIE.login)).toContain(`Path=${BASE}/api/auth;`)
 
@@ -200,11 +220,5 @@ describe('cookie paths', () => {
     expect(setCookieFor(cleared, COOKIE.login)).toBe(
       `${COOKIE.login}=; Path=${BASE}/api/auth; Max-Age=0; HttpOnly; SameSite=Lax; Secure`,
     )
-
-    // Payload writes the access cookie itself on refresh-token and logout with a hardcoded Path=/.
-    const session = await call('/auth/logout', '', {}, endpointsFor(BASE))
-    for (const name of [COOKIE.access, COOKIE.refresh, COOKIE.idToken]) {
-      expect(setCookieFor(session, name)).toContain('Path=/;')
-    }
   })
 })
