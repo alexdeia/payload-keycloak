@@ -11,7 +11,7 @@ import type { PluginContext } from './types.js'
 import { clearSessionCookies, readCookie, sessionCookies } from './cookies.js'
 import { expiresAt } from './keycloak.js'
 
-const appendCookies = (req: { responseHeaders?: Headers }, cookies: string[]) => {
+export const appendCookies = (req: { responseHeaders?: Headers }, cookies: string[]) => {
   req.responseHeaders = req.responseHeaders ?? new Headers()
   for (const cookie of cookies) {
     req.responseHeaders.append('Set-Cookie', cookie)
@@ -43,18 +43,22 @@ export const createRefreshHook =
       throw new Forbidden(args.req.t)
     }
     const tokens = await ctx.keycloak.refresh(refreshToken)
-    // Payload writes the access-token cookie from `refreshedToken`; the rest goes through responseHeaders.
-    appendCookies(args.req, sessionCookies(tokens, ctx.cookies, ctx.cookieSettings).slice(1))
+    appendCookies(
+      args.req,
+      sessionCookies(tokens, ctx.cookies, ctx.cookiePaths, ctx.cookieSettings),
+    )
     const exp =
       expiresAt(tokens.refresh_token) ??
       expiresAt(tokens.access_token) ??
       Date.now() + tokens.expires_in * 1000
-    return { exp: toSeconds(exp), refreshedToken: tokens.access_token, setCookie: true, user }
+    // With `setCookie` Payload would write the access cookie to a hardcoded `Path=/`. Without it
+    // `refreshedToken` is not stripped from the response body, so the real token must not be there.
+    return { exp: toSeconds(exp), refreshedToken: '', setCookie: false, user }
   }
 
-/** `POST {api}/{users}/logout` (inactivity screen): Payload clears the access cookie, we clear the rest. */
+/** `POST {api}/{users}/logout` (inactivity screen): Payload clears the access cookie only, and only on `/`. */
 export const createAfterLogoutHook =
   (ctx: PluginContext): CollectionAfterLogoutHook =>
   ({ req }) => {
-    appendCookies(req, clearSessionCookies(ctx.cookies, ctx.cookieSettings).slice(1))
+    appendCookies(req, clearSessionCookies(ctx.cookies, ctx.cookiePaths, ctx.cookieSettings))
   }

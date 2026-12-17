@@ -11,7 +11,7 @@ import {
   INTERNAL_SUB,
   STRATEGY_NAME,
 } from '../src/strategy.js'
-import { COOKIE, testContext } from './helpers/context.js'
+import { COOKIE, scopes, testContext } from './helpers/context.js'
 import { fakeKeycloak, type FakeKeycloak, KC } from './helpers/keycloak.js'
 import { getTestPayload } from './helpers/payload.js'
 
@@ -30,10 +30,10 @@ const info = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 
-async function authenticate(headers: Record<string, string>, canSetHeaders = false) {
+async function authenticate(headers: Record<string, string>) {
   const payload = await getTestPayload()
   const result = await createStrategy(ctx).authenticate({
-    canSetHeaders,
+    canSetHeaders: false,
     headers: new Headers(headers),
     payload,
   })
@@ -195,12 +195,19 @@ describe('keycloak strategy', () => {
     expect(silent.user?.keycloakSub).toBe(SUB)
     expect(silent.responseHeaders).toBeUndefined()
 
-    ctx.keycloak = createKeycloak({ ...KC, getKey: fake.getKey })
-    const rest = await authenticate({ cookie }, true)
-    expect(rest.user?.keycloakSub).toBe(SUB)
-    const cookies = rest.responseHeaders?.getSetCookie() ?? []
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.access}=${fresh}`))).toBe(true)
-    expect(cookies.some((c) => c.startsWith(`${COOKIE.refresh}=rt-2`))).toBe(true)
+    const withBase = testContext(fake.getKey, { basePath: '/sub-path' })
+    const rest = await createStrategy(withBase).authenticate({
+      canSetHeaders: true,
+      headers: new Headers({ cookie }),
+      payload: await getTestPayload(),
+    })
+    expect((rest.user as KeycloakUser | null)?.keycloakSub).toBe(SUB)
+    expect(scopes(rest.responseHeaders?.getSetCookie())).toEqual([
+      `${COOKIE.access}=; Path=/; Max-Age=0`,
+      `${COOKIE.access}=${fresh}; Path=/sub-path; Max-Age=1800`,
+      `${COOKIE.refresh}=; Path=/; Max-Age=0`,
+      `${COOKIE.refresh}=rt-2; Path=/sub-path; Max-Age=1800`,
+    ])
   })
 
   it('a Bearer token is never refreshed', async () => {

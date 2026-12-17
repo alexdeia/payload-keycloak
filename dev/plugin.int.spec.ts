@@ -1,4 +1,4 @@
-import type { CollectionConfig, Config } from 'payload'
+import type { CollectionConfig, Config, PayloadRequest } from 'payload'
 
 import { isValidElement, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
@@ -9,6 +9,7 @@ import { LoginRedirect } from '../src/components/LoginRedirect.js'
 import { LogoutButton } from '../src/components/LogoutButton.js'
 import { keycloakAuth } from '../src/index.js'
 import { INTERNAL_STRATEGY_NAME, STRATEGY_NAME } from '../src/strategy.js'
+import { scopes } from './helpers/context.js'
 
 // The @payloadcms/ui barrel pulls in .css, which the ESM loader cannot handle under node.
 vi.mock('@payloadcms/ui', () => ({ LogOutIcon: () => null }))
@@ -163,6 +164,17 @@ describe('endpoints', () => {
       '/auth/callback',
       '/auth/logout',
     ])
+  })
+
+  it('cookie paths follow the basePath option and the custom API route', async () => {
+    const config = build({ basePath: BASE }, { routes: { api: '/rest' } })
+    const logout = config.endpoints!.find((endpoint) => endpoint.path === '/auth/logout')!
+    const req = { headers: new Headers() } as PayloadRequest
+    await logout.handler(req)
+
+    const cleared = scopes(req.responseHeaders?.getSetCookie())
+    expect(cleared).toContain(`payload-token=; Path=${BASE}; Max-Age=0`)
+    expect(cleared).toContain(`payload-id-token=; Path=${BASE}/rest/auth; Max-Age=0`)
   })
 })
 
