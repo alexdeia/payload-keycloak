@@ -11,7 +11,7 @@ import type { PluginContext } from './types.js'
 import { clearSessionCookies, readCookie, sessionCookies } from './cookies.js'
 import { expiresAt } from './keycloak.js'
 
-const appendCookies = (req: { responseHeaders?: Headers }, cookies: string[]) => {
+export const appendCookies = (req: { responseHeaders?: Headers }, cookies: string[]) => {
   req.responseHeaders = req.responseHeaders ?? new Headers()
   for (const cookie of cookies) {
     req.responseHeaders.append('Set-Cookie', cookie)

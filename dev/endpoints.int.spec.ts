@@ -1,8 +1,17 @@
-import type { Endpoint, PayloadHandler, PayloadRequest } from 'payload'
-
+import { mongooseAdapter } from '@payloadcms/db-mongodb'
+import {
+  buildConfig,
+  type Endpoint,
+  handleEndpoints,
+  mergeHeaders,
+  type PayloadHandler,
+  type PayloadRequest,
+  type SanitizedConfig,
+} from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { createEndpoints } from '../src/endpoints.js'
+import { keycloakAuth } from '../src/index.js'
 import { COOKIE, scopes, testContext } from './helpers/context.js'
 import { fakeKeycloak, type FakeKeycloak, KC, OIDC } from './helpers/keycloak.js'
 import { makeTestReq } from './helpers/payload.js'
@@ -13,16 +22,23 @@ const BASE = '/sub-path'
 let fake: FakeKeycloak
 let handlers: Record<string, PayloadHandler>
 
-const call = (
+/** The handler alone, its response merged with `req.responseHeaders` the way Payload does it. */
+const call = async (
   path: string,
   query = '',
   headers: Record<string, string> = {},
   on: Record<string, PayloadHandler> = handlers,
-) =>
-  makeTestReq({
+) => {
+  const req = await makeTestReq({
     headers: new Headers(headers),
     url: `${SERVER}${BASE}/api${path}${query}`,
-  } as Partial<PayloadRequest>).then((req) => on[path](req) as Promise<Response>)
+  } as Partial<PayloadRequest>)
+  const { headers: own, status } = await on[path](req)
+  return new Response(null, {
+    headers: mergeHeaders(req.responseHeaders ?? new Headers(), own),
+    status,
+  })
+}
 
 const cookieValue = (response: Response, name: string) =>
   response.headers
@@ -220,5 +236,95 @@ describe('login cookie path', () => {
     expect(setCookieFor(cleared, COOKIE.login)).toBe(
       `${COOKIE.login}=; Path=${BASE}/api/auth; Max-Age=0; HttpOnly; SameSite=Lax; Secure`,
     )
+  })
+})
+
+/*
+ * The whole request path: the strategy refreshes the expired session before the handler runs, and
+ * Payload appends the cookies it wrote after the ones on the handler's own response.
+ */
+describe('through handleEndpoints with an expired access token', () => {
+  let config: SanitizedConfig
+
+  beforeAll(async () => {
+    config = await buildConfig({
+      collections: [{ slug: 'users', auth: true, fields: [] }],
+      db: mongooseAdapter({ url: process.env.DATABASE_URL! }),
+      plugins: [keycloakAuth({ ...KC, basePath: BASE, getKey: fake.getKey, serverURL: SERVER })],
+      secret: 'test',
+      // Its request at init would take the stubbed refresh response.
+      telemetry: false,
+      typescript: { autoGenerate: false },
+    })
+  })
+
+  const tokens = (name: string, access: string) => ({
+    access_token: access,
+    expires_in: 300,
+    id_token: `${name}-id`,
+    refresh_expires_in: 1800,
+    refresh_token: `${name}-refresh`,
+  })
+
+  /** Sends the request with an expired session that the strategy refreshes to `refreshed-*`. */
+  const send = async (path: string, refreshToken: string, cookie = '') => {
+    const expired = await fake.sign({ sub: 'sub-endpoints' }, { expiresIn: -60 })
+    const refreshed = tokens('refreshed', await fake.sign({ sub: 'sub-endpoints' }))
+    fake.fetchMock.mockImplementationOnce(() => Promise.resolve(Response.json(refreshed)))
+    const response = await handleEndpoints({
+      config,
+      payloadInstanceCacheKey: 'endpoints',
+      request: new Request(`${SERVER}/api${path}`, {
+        headers: {
+          cookie: `${COOKIE.access}=${expired}; ${COOKIE.refresh}=${refreshToken}; ${COOKIE.idToken}=old-id; ${cookie}`,
+        },
+      }),
+    })
+    // Without the refresh there is nothing to override and the cases below would pass on their own.
+    expect(response.headers.getSetCookie().join()).toContain('refreshed-refresh')
+    return response
+  }
+
+  /** What a browser is left with: later headers win, `Max-Age=0` removes. */
+  const jar = (response: Response) => {
+    const kept = new Map<string, string>()
+    for (const cookie of scopes(response.headers.getSetCookie())) {
+      const [pair, path, maxAge] = cookie.split('; ')
+      const [name, value] = pair.split('=')
+      if (maxAge === 'Max-Age=0') {
+        kept.delete(`${name}; ${path}`)
+      } else {
+        kept.set(`${name}; ${path}`, value)
+      }
+    }
+    return Object.fromEntries(kept)
+  }
+
+  it('logout leaves no session cookie and keeps the id_token_hint from the request', async () => {
+    const response = await send('/auth/logout', 'logout-rt')
+    expect(response.status).toBe(302)
+    expect(new URL(response.headers.get('location')!).searchParams.get('id_token_hint')).toBe(
+      'old-id',
+    )
+    expect(jar(response)).toEqual({})
+  })
+
+  it('callback leaves the new session, not the refreshed old one', async () => {
+    const access = await fake.sign({ name: 'new', sub: 'sub-endpoints' })
+    fake.tokens = tokens('new', access)
+    const login = encodeURIComponent(
+      JSON.stringify({ redirect: '/admin', state: 'st-1', verifier: 'ver-1' }),
+    )
+    const response = await send(
+      '/auth/callback?code=c-1&state=st-1',
+      'callback-rt',
+      `${COOKIE.login}=${login}`,
+    )
+    expect(response.headers.get('location')).toBe(`${SERVER}${BASE}/admin`)
+    expect(jar(response)).toEqual({
+      [`${COOKIE.access}; Path=${BASE}`]: access,
+      [`${COOKIE.idToken}; Path=${BASE}/api/auth`]: 'new-id',
+      [`${COOKIE.refresh}; Path=${BASE}`]: 'new-refresh',
+    })
   })
 })

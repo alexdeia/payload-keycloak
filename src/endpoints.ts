@@ -1,22 +1,24 @@
-import type { Endpoint, PayloadHandler } from 'payload'
+import type { Endpoint, PayloadHandler, PayloadRequest } from 'payload'
 
 import { randomBytes } from 'node:crypto'
 
 import type { PluginContext } from './types.js'
 
 import { clearCookie, clearSessionCookies, readCookie, sessionCookies, setCookie } from './cookies.js'
+import { appendCookies } from './hooks.js'
 import { pkce } from './keycloak.js'
 
 const LOGIN_TTL_SECONDS = 600
 
 type LoginState = { redirect: string; state: string; verifier: string }
 
-const redirectTo = (location: string, cookies: string[] = []): Response => {
-  const headers = new Headers({ Location: location })
-  for (const cookie of cookies) {
-    headers.append('Set-Cookie', cookie)
-  }
-  return new Response(null, { headers, status: 302 })
+/**
+ * Cookies go through `req.responseHeaders`, not the response: Payload appends the former after the
+ * latter, so a session the strategy has just refreshed would override what the endpoint sets.
+ */
+const redirectTo = (req: PayloadRequest, location: string, cookies: string[]): Response => {
+  appendCookies(req, cookies)
+  return new Response(null, { headers: { Location: location }, status: 302 })
 }
 
 const parseLoginState = (raw: string | undefined): LoginState | undefined => {
@@ -50,8 +52,8 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
     value && value.startsWith('/') && !value.startsWith('//') ? value : adminRoute
 
   // LoginRedirect stops auto-redirecting when `error` is present, so a broken IdP cannot loop.
-  const loginFailed = (reason: string) =>
-    redirectTo(absolute(`${adminRoute}${loginRoute}?error=${encodeURIComponent(reason)}`), [
+  const loginFailed = (req: PayloadRequest, reason: string) =>
+    redirectTo(req, absolute(`${adminRoute}${loginRoute}?error=${encodeURIComponent(reason)}`), [
       clearCookie(cookies.login, cookieSettings, cookiePaths.login),
     ])
 
@@ -63,6 +65,7 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
       verifier,
     }
     return redirectTo(
+      req,
       keycloak.authorizationUrl({
         codeChallenge: challenge,
         redirectUri: callbackUri,
@@ -81,28 +84,29 @@ export function createEndpoints(ctx: PluginContext): Endpoint[] {
   const callback: PayloadHandler = async (req) => {
     const error = req.searchParams.get('error')
     if (error) {
-      return loginFailed(error)
+      return loginFailed(req, error)
     }
     const saved = parseLoginState(readCookie(req.headers, cookies.login))
     const code = req.searchParams.get('code')
     const state = req.searchParams.get('state')
     if (!saved || !code || !state || state !== saved.state) {
-      return loginFailed('state_mismatch')
+      return loginFailed(req, 'state_mismatch')
     }
     try {
       const tokens = await keycloak.exchangeCode(code, callbackUri, saved.verifier)
-      return redirectTo(absolute(saved.redirect), [
+      return redirectTo(req, absolute(saved.redirect), [
         ...sessionCookies(tokens, cookies, cookiePaths, cookieSettings),
         clearCookie(cookies.login, cookieSettings, cookiePaths.login),
       ])
     } catch (err) {
       req.payload.logger.error({ err, msg: '[keycloak-auth] code exchange failed' })
-      return loginFailed('code_exchange_failed')
+      return loginFailed(req, 'code_exchange_failed')
     }
   }
 
   const logout: PayloadHandler = (req) =>
     redirectTo(
+      req,
       keycloak.endSessionUrl({
         idToken: readCookie(req.headers, cookies.idToken),
         postLogoutRedirectUri: absolute(adminRoute),

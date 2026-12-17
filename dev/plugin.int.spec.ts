@@ -169,9 +169,10 @@ describe('endpoints', () => {
   it('cookie paths follow the basePath option and the custom API route', async () => {
     const config = build({ basePath: BASE }, { routes: { api: '/rest' } })
     const logout = config.endpoints!.find((endpoint) => endpoint.path === '/auth/logout')!
-    const response = await logout.handler({ headers: new Headers() } as PayloadRequest)
+    const req = { headers: new Headers() } as PayloadRequest
+    await logout.handler(req)
 
-    const cleared = scopes(response.headers.getSetCookie())
+    const cleared = scopes(req.responseHeaders?.getSetCookie())
     expect(cleared).toContain(`payload-token=; Path=${BASE}; Max-Age=0`)
     expect(cleared).toContain(`payload-id-token=; Path=${BASE}/rest/auth; Max-Age=0`)
   })
