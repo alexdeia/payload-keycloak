@@ -1,6 +1,6 @@
 import type { JWTVerifyGetKey } from 'jose'
 
-import type { CookieNames, CookieSettings } from './cookies.js'
+import type { CookieNames, CookiePaths, CookieSettings } from './cookies.js'
 import type { Keycloak } from './keycloak.js'
 
 /** Nested boolean permissions, e.g. `{ posts: { edit: true } }`, read from a userinfo claim. */
@@ -51,6 +51,7 @@ export type PluginContext = {
   allowedOrigins: string[]
   apiRoute: string
   basePath: string
+  cookiePaths: CookiePaths
   cookies: CookieNames
   cookieSettings: CookieSettings
   internalHosts: string[]

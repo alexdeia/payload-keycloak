@@ -1,7 +1,16 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { clearCookie, cookieNames, readCookie, sessionCookies, setCookie } from '../src/cookies.js'
+import {
+  clearCookie,
+  clearSessionCookies,
+  cookieNames,
+  cookiePaths,
+  readCookie,
+  sessionCookies,
+  setCookie,
+} from '../src/cookies.js'
 import { createKeycloak, expiresAt, KeycloakError, pkce } from '../src/keycloak.js'
+import { scopes } from './helpers/context.js'
 import { fakeKeycloak, type FakeKeycloak, ISSUER, KC, OIDC } from './helpers/keycloak.js'
 
 const COOKIE = cookieNames('payload')
@@ -282,25 +291,86 @@ describe('cookies', () => {
     )
   })
 
-  it('sessionCookies: lifetime from refresh_expires_in, refresh/id only when present', () => {
-    const full = sessionCookies(
-      {
-        access_token: 'a',
-        expires_in: 300,
-        id_token: 'i',
-        refresh_expires_in: 1800,
-        refresh_token: 'r',
-      },
-      COOKIE,
-      { sameSite: 'Lax', secure: false },
-    )
-    expect(full).toHaveLength(3)
-    expect(full[0]).toContain(`${COOKIE.access}=a; Path=/; Max-Age=1800`)
-    expect(full[1]).toContain(`${COOKIE.refresh}=r; Path=/; Max-Age=1800`)
-    expect(full[2]).toContain(`${COOKIE.idToken}=i;`)
+  it('cookiePaths: the app prefix for the session, the auth routes for id-token and login', () => {
+    expect(cookiePaths('/sub-path', '/api')).toEqual({
+      access: '/sub-path',
+      idToken: '/sub-path/api/auth',
+      login: '/sub-path/api/auth',
+      refresh: '/sub-path',
+    })
+    expect(cookiePaths('', '/api')).toEqual({
+      access: '/',
+      idToken: '/api/auth',
+      login: '/api/auth',
+      refresh: '/',
+    })
+  })
 
+  describe('session cookies', () => {
     const settings = { sameSite: 'Lax' as const, secure: false }
-    const bare = sessionCookies({ access_token: 'a', expires_in: 300 }, COOKIE, settings)
-    expect(bare).toEqual([setCookie(COOKIE.access, 'a', { maxAge: 300, settings })])
+    const tokens = {
+      access_token: 'a',
+      expires_in: 300,
+      id_token: 'i',
+      refresh_expires_in: 1800,
+      refresh_token: 'r',
+    }
+
+    it('under a basePath each one is cleared on / before it is set on its own path', () => {
+      expect(
+        scopes(sessionCookies(tokens, COOKIE, cookiePaths('/sub-path', '/api'), settings)),
+      ).toEqual([
+        'payload-token=; Path=/; Max-Age=0',
+        'payload-token=a; Path=/sub-path; Max-Age=1800',
+        'payload-refresh=; Path=/; Max-Age=0',
+        'payload-refresh=r; Path=/sub-path; Max-Age=1800',
+        'payload-id-token=; Path=/; Max-Age=0',
+        'payload-id-token=i; Path=/sub-path/api/auth; Max-Age=1800',
+      ])
+    })
+
+    it('without a basePath only id-token moves, so only id-token is cleared on /', () => {
+      expect(scopes(sessionCookies(tokens, COOKIE, cookiePaths('', '/api'), settings))).toEqual([
+        'payload-token=a; Path=/; Max-Age=1800',
+        'payload-refresh=r; Path=/; Max-Age=1800',
+        'payload-id-token=; Path=/; Max-Age=0',
+        'payload-id-token=i; Path=/api/auth; Max-Age=1800',
+      ])
+    })
+
+    it('a token missing from the response leaves its cookie alone, on / as well', () => {
+      expect(
+        scopes(
+          sessionCookies(
+            { access_token: 'a', expires_in: 300 },
+            COOKIE,
+            cookiePaths('/sub-path', '/api'),
+            settings,
+          ),
+        ),
+      ).toEqual([
+        'payload-token=; Path=/; Max-Age=0',
+        'payload-token=a; Path=/sub-path; Max-Age=300',
+      ])
+    })
+
+    it('clearing covers both the current path and /', () => {
+      expect(
+        scopes(clearSessionCookies(COOKIE, cookiePaths('/sub-path', '/api'), settings)),
+      ).toEqual([
+        'payload-token=; Path=/; Max-Age=0',
+        'payload-token=; Path=/sub-path; Max-Age=0',
+        'payload-refresh=; Path=/; Max-Age=0',
+        'payload-refresh=; Path=/sub-path; Max-Age=0',
+        'payload-id-token=; Path=/; Max-Age=0',
+        'payload-id-token=; Path=/sub-path/api/auth; Max-Age=0',
+      ])
+      expect(scopes(clearSessionCookies(COOKIE, cookiePaths('', '/api'), settings))).toEqual([
+        'payload-token=; Path=/; Max-Age=0',
+        'payload-refresh=; Path=/; Max-Age=0',
+        'payload-id-token=; Path=/; Max-Age=0',
+        'payload-id-token=; Path=/api/auth; Max-Age=0',
+      ])
+    })
   })
 })

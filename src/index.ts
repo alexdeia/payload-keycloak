@@ -2,7 +2,7 @@ import type { CollectionConfig, Config, Field, Plugin } from 'payload'
 
 import type { KeycloakAuthMessages, KeycloakAuthOptions, PluginContext } from './types.js'
 
-import { cookieNames } from './cookies.js'
+import { cookieNames, cookiePaths } from './cookies.js'
 import { createEndpoints } from './endpoints.js'
 import { createAfterLogoutHook, createMeHook, createRefreshHook } from './hooks.js'
 import { createKeycloak } from './keycloak.js'
@@ -36,7 +36,7 @@ const DEFAULT_MESSAGES: KeycloakAuthMessages = {
   signOut: 'Log out',
 }
 
-/** Lifetime Payload gives the access-token cookie on refresh; the tokens inside expire on their own. */
+/** Payload's own `tokenExpiration`; the session cookies take their lifetime from the refresh token. */
 const COOKIE_LIFETIME_SECONDS = 10 * 60 * 60
 
 /** Resolved through the host app's import map, so it must match this package's name. */
@@ -74,14 +74,17 @@ export const keycloakAuth =
     }
 
     const declaredAuth = typeof users.auth === 'object' ? users.auth : {}
+    const apiRoute = config.routes?.api ?? '/api'
+    const basePath = options.basePath ?? ''
     const ctx: PluginContext = {
       adminRoute: config.routes?.admin ?? '/admin',
       allowedOrigins: [options.serverURL, ...(options.allowedOrigins ?? [])],
-      apiRoute: config.routes?.api ?? '/api',
-      basePath: options.basePath ?? '',
+      apiRoute,
+      basePath,
+      cookiePaths: cookiePaths(basePath, apiRoute),
       cookies: cookieNames(config.cookiePrefix ?? 'payload'),
-      // One settings object for both writers: the plugin writes these cookies on the OIDC
-      // callback, Payload rewrites the access one on refresh and logout.
+      // One settings object for both writers: the plugin writes these cookies, Payload clears the
+      // access one on `/` on logout.
       cookieSettings: {
         sameSite: 'Lax',
         secure: options.serverURL.startsWith('https://'),
